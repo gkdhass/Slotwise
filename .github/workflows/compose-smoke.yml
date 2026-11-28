@@ -57,9 +57,77 @@ jobs:
           curl -kfsS https://localhost/metrics | grep -q "http_requests_total"
           curl -kfsS https://localhost/ | grep -qi "slotwise"
 
+      - name: Create sensor and ingest events
+        run: |
+          TOKEN=$(curl -kfsS -X POST https://localhost/api/v1/auth/login \
+            -H "Content-Type: application/json" \
+            -d '{"email":"admin@slotwise.local","password":"CI-Only-Admin-Password-2026!"}' | jq -r .access_token)
+          curl -kfsS -X POST https://localhost/api/v1/auth/change-password \
+            -H "Authorization: Bearer ${TOKEN}" -H "X-Requested-With: slotwise-dashboard" \
+            -H "Content-Type: application/json" \
+            -d '{"current_password":"CI-Only-Admin-Password-2026!","new_password":"CI-Only-Admin-Password-2026!"}' || true
+          TOKEN=$(curl -kfsS -X POST https://localhost/api/v1/auth/login \
+            -H "Content-Type: application/json" \
+            -d '{"email":"admin@slotwise.local","password":"CI-Only-Admin-Password-2026!"}' | jq -r .access_token)
+          API_KEY=$(curl -kfsS -X POST https://localhost/api/v1/sensors \
+            -H "Authorization: Bearer ${TOKEN}" -H "X-Requested-With: slotwise-dashboard" \
+            -H "Content-Type: application/json" \
+            -d '{"name":"smoke","sensor_type":"test"}' | jq -r .api_key)
+          echo "${API_KEY}" > /tmp/smoke_api_key
+          for i in $(seq 1 5); do
+            curl -kfsS -X POST https://localhost/api/v1/events \
+              -H "X-Sensor-Key: ${API_KEY}" -H "Content-Type: application/json" \
+              -d "{\"source_type\":\"ZEEK\",\"source_id\":\"smoke\",\"observed_at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"event_type\":\"NETWORK_FLOW\",\"external_id\":\"smoke-${i}\",\"normalized_payload\":{\"type\":\"network_flow\",\"src_ip\":\"1.1.1.1\",\"dst_ip\":\"2.2.2.2\",\"src_port\":80,\"dst_port\":443,\"protocol\":6,\"flow_duration\":1.0,\"flow_bytes_s\":1,\"flow_bytes_d\":1,\"flow_packets_s\":1,\"flow_packets_d\":1,\"fwd_packet_length_max\":1,\"fwd_packet_length_min\":1,\"fwd_packet_length_mean\":1,\"fwd_packet_length_std\":1,\"bwd_packet_length_max\":1,\"bwd_packet_length_min\":1,\"bwd_packet_length_mean\":1,\"bwd_packet_length_std\":1}}" >/dev/null
+          done
+
+      - name: Assert ingestion and indexing
+        run: |
+          curl -kfsS https://localhost/api/v1/readyz | grep -q '"status":"ok"'
+          psql_query() {
+            docker compose -f docker-compose.yml exec -T postgres \
+              psql -U slotwise_migrator -d slotwise -Atc "$1"
+          }
+
+          # Poll until the worker has moved all five events to QUEUED and
+          # stamped preprocessed_at, with an explicit timeout.
+          QUEUED=0
+          for attempt in $(seq 1 30); do
+            QUEUED=$(psql_query "SELECT count(*) FROM events WHERE processing_status='QUEUED' AND preprocessed_at IS NOT NULL;")
+            if [ "${QUEUED}" -ge 5 ]; then
+              break
+            fi
+            echo "preprocessing attempt ${attempt}/30: QUEUED=${QUEUED}"
+            sleep 2
+          done
+          test "${QUEUED}" -ge 5
+
+          # Poll until the outbox drainer has no PENDING rows, with a timeout.
+          PENDING=1
+          for attempt in $(seq 1 30); do
+            PENDING=$(psql_query "SELECT count(*) FROM event_outbox WHERE status='PENDING';")
+            if [ "${PENDING}" = "0" ]; then
+              break
+            fi
+            echo "outbox drain attempt ${attempt}/30: PENDING=${PENDING}"
+            sleep 2
+          done
+          test "${PENDING}" = "0"
+
+          # The application role must not be able to mutate the audit trail.
+          if docker compose -f docker-compose.yml exec -T postgres \
+            psql -U slotwise_app -d slotwise -c "UPDATE audit_logs SET action='x';" 2>/dev/null; then
+            echo "audit_logs UPDATE allowed for app role"; exit 1
+          fi
+          if docker compose -f docker-compose.yml exec -T postgres \
+            psql -U slotwise_app -d slotwise -c "DELETE FROM audit_logs;" 2>/dev/null; then
+            echo "audit_logs DELETE allowed for app role"; exit 1
+          fi
+
       - name: Dump compose logs on failure
         if: failure()
-        run: docker compose -f docker-compose.yml logs --no-color --tail=300
+        run: |
+          docker compose -f docker-compose.yml ps
+          docker compose -f docker-compose.yml logs --no-color --tail=300
 
       - name: Stop the stack
         if: always()

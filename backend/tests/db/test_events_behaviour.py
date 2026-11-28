@@ -229,6 +229,142 @@ async def test_20_concurrent_identical_submissions_one_event(
     assert final_counts[2] == initial_counts[2] + 1, "exactly one outbox row"
 
 
+# ============================================================================
+# C2. Concurrent identical submissions on separate connections -> one row
+# ============================================================================
+
+
+@pytest.mark.db
+async def test_concurrent_identical_submissions_race_one_event(
+    race_api_client: Any, race_session_factory: Any, migration_engine: Any, settings: Any
+) -> None:
+    """Eight truly concurrent identical posts dedupe without a 500.
+
+    Every request checks out its own pooled connection, so the SELECT-then-INSERT
+    race that used to surface as a unique-violation 500 is exercised for real.
+    """
+    import asyncio
+
+    from sqlalchemy import select, text
+
+    from app.core.security import create_access_token, hash_password
+    from app.models.identity import Role, User
+
+    email = f"race-sensor-admin-{uuid.uuid4().hex}@example.com"
+    created_role_id = None
+    async with race_session_factory() as session:
+        role = await session.scalar(select(Role).where(Role.name == "ADMIN"))
+        if role is None:
+            role = Role(name="ADMIN", description="ADMIN (race sensor fixture)")
+            session.add(role)
+            await session.flush()
+            created_role_id = role.id
+        admin = User(
+            email=email,
+            password_hash=hash_password("Race-Password-2026!", settings=settings),
+            role_id=role.id,
+            is_active=True,
+            must_change_password=False,
+        )
+        session.add(admin)
+        await session.flush()
+        admin_id = admin.id
+        await session.commit()
+    headers = {
+        "Authorization": f"Bearer {create_access_token(admin_id, 'ADMIN', settings=settings)}"
+    }
+
+    sensor_response = await race_api_client.post(
+        "/api/v1/sensors",
+        headers=headers,
+        json={"name": f"race-sensor-{uuid.uuid4().hex[:8]}", "sensor_type": "test"},
+    )
+    assert sensor_response.status_code == 201, sensor_response.text
+    sensor_id = sensor_response.json()["sensor"]["id"]
+    sensor_key = sensor_response.json()["api_key"]
+
+    envelope = valid_zeek_event()
+    external_id = f"evt-race-{uuid.uuid4().hex}"
+    envelope["external_id"] = external_id
+
+    try:
+        responses = await asyncio.gather(
+            *(
+                race_api_client.post(
+                    "/api/v1/events",
+                    headers={"X-Sensor-Key": sensor_key},
+                    json=envelope,
+                )
+                for _ in range(8)
+            )
+        )
+
+        codes = [response.status_code for response in responses]
+        assert codes.count(202) == 1, f"exactly one create: {codes}"
+        assert codes.count(200) == 7, f"seven deduped duplicates: {codes}"
+        assert all(200 <= code < 300 for code in codes), f"no 5xx/4xx: {codes}"
+
+        event_ids = {response.json()["event_id"] for response in responses}
+        assert len(event_ids) == 1, f"all responses share one event id: {event_ids}"
+
+        async with race_session_factory() as session:
+            events = await session.scalar(
+                text("SELECT count(*) FROM events WHERE external_id = :eid"),
+                {"eid": external_id},
+            )
+            outbox = await session.scalar(
+                text("SELECT count(*) FROM event_outbox WHERE event_id = :eid"),
+                {"eid": next(iter(event_ids))},
+            )
+        assert events == 1, f"one committed event row, got {events}"
+        assert outbox == 1, f"one committed outbox row, got {outbox}"
+    finally:
+        async with migration_engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "DELETE FROM event_outbox WHERE event_id IN "
+                    "(SELECT id FROM events WHERE external_id = :eid)"
+                ),
+                {"eid": external_id},
+            )
+            await connection.execute(
+                text(
+                    "DELETE FROM event_labels WHERE event_id IN "
+                    "(SELECT id FROM events WHERE external_id = :eid)"
+                ),
+                {"eid": external_id},
+            )
+            await connection.execute(
+                text("DELETE FROM events WHERE external_id = :eid"), {"eid": external_id}
+            )
+            if sensor_id is not None:
+                await connection.execute(
+                    text("DELETE FROM sensors WHERE id = :sid"), {"sid": sensor_id}
+                )
+            await connection.execute(
+                text("ALTER TABLE audit_logs DISABLE TRIGGER audit_logs_no_delete")
+            )
+            try:
+                await connection.execute(
+                    text("DELETE FROM audit_logs WHERE actor_id = :uid"), {"uid": admin_id}
+                )
+                await connection.execute(
+                    text("DELETE FROM users WHERE id = :uid"), {"uid": admin_id}
+                )
+            finally:
+                await connection.execute(
+                    text("ALTER TABLE audit_logs ENABLE TRIGGER audit_logs_no_delete")
+                )
+            if created_role_id is not None:
+                await connection.execute(
+                    text(
+                        "DELETE FROM roles WHERE id = :rid "
+                        "AND NOT EXISTS (SELECT 1 FROM users WHERE users.role_id = roles.id)"
+                    ),
+                    {"rid": created_role_id},
+                )
+
+
 pytestmark = [pytest.mark.db]
 
 

@@ -34,9 +34,13 @@ from app.api.deps import (
     require_permission,
 )
 from app.core.errors import BadRequestError, NotFoundError, ServiceUnavailableError
+from app.core.metrics import (
+    EVENTS_DUPLICATE_TOTAL,
+    EVENTS_RECEIVED_TOTAL,
+    EVENTS_REJECTED_TOTAL,
+)
 from app.core.upload_scanner import DefaultUploadScanner, UploadRejectedError, UploadScanner
 from app.models.enums import EventStatus, EventType, SourceType
-from app.models.events import Event
 from app.repositories.events import (
     EventLabelRepository,
     EventOutboxRepository,
@@ -102,6 +106,7 @@ async def post_event(
     try:
         envelope = EventEnvelope.model_validate(body)
     except ValidationError as exc:
+        EVENTS_REJECTED_TOTAL.labels(reason="INVALID_EVENT").inc()
         raise BadRequestError(str(exc), code="INVALID_EVENT") from exc
 
     # For MVP: accept any source_id (real implementation would verify sensor matches)
@@ -112,6 +117,7 @@ async def post_event(
             envelope.source_id, envelope.external_id
         )
     if existing is not None:
+        EVENTS_DUPLICATE_TOTAL.inc()
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={
@@ -129,22 +135,36 @@ async def post_event(
     except ServiceUnavailableError:
         raise  # domain handler turns this into 503 with Retry-After
 
-    # Atomic transaction: event + optional label + outbox
-    event = Event(
-        external_id=envelope.external_id,
-        source_type=envelope.source_type.value,
-        source_id=envelope.source_id,
-        observed_at=envelope.observed_at,
-        event_type=envelope.event_type.value,
-        raw_ref=row_key,
-        raw_checksum=envelope.compute_checksum(),
-        normalized_payload=envelope.normalized_payload.model_dump(mode="json", by_alias=True),
-        schema_version=envelope.schema_version,
-        processing_status=EventStatus.VALIDATED.value,
-        received_via="api",
+    # Atomic transaction: event + optional label + outbox. The insert is
+    # conflict-aware so two concurrent deliveries of the same (source_id,
+    # external_id) cannot both insert; the loser reads the winner's row and is
+    # reported as a duplicate instead of surfacing a unique-violation 500.
+    event, created = await EventRepository(session).insert_if_absent(
+        {
+            "external_id": envelope.external_id,
+            "source_type": envelope.source_type.value,
+            "source_id": envelope.source_id,
+            "observed_at": envelope.observed_at,
+            "event_type": envelope.event_type.value,
+            "raw_ref": row_key,
+            "raw_checksum": envelope.compute_checksum(),
+            "normalized_payload": envelope.normalized_payload.model_dump(
+                mode="json", by_alias=True
+            ),
+            "schema_version": envelope.schema_version,
+            "processing_status": EventStatus.VALIDATED.value,
+            "received_via": "api",
+        }
     )
-    session.add(event)
-    await session.flush()
+    if not created:
+        EVENTS_DUPLICATE_TOTAL.inc()
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "event_id": str(event.id),
+                "duplicate": True,
+            },
+        )
 
     if envelope.label is not None:
         await EventLabelRepository(session).create(
@@ -166,6 +186,7 @@ async def post_event(
     )
     await session.commit()
 
+    EVENTS_RECEIVED_TOTAL.inc()
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,
         content={
@@ -353,23 +374,28 @@ async def _process_row(
     row_key = f"imports/{upload_id}/rows/{row_number}.json"
     await storage.put_object(row_key, row_bytes, content_type="application/json")
 
-    event = Event(
-        external_id=external_id,
-        source_type=envelope.source_type.value,
-        source_id=envelope.source_id,
-        observed_at=envelope.observed_at,
-        event_type=envelope.event_type.value,
-        raw_ref=row_key,
-        raw_checksum=envelope.compute_checksum(),
-        normalized_payload=envelope.normalized_payload.model_dump(mode="json", by_alias=True),
-        schema_version=envelope.schema_version,
-        processing_status=EventStatus.RECEIVED.value,
-        received_via="import",
-        imported_by=principal.user_id,
-        asset_id=envelope.asset_id,
+    event, created = await events.insert_if_absent(
+        {
+            "external_id": external_id,
+            "source_type": envelope.source_type.value,
+            "source_id": envelope.source_id,
+            "observed_at": envelope.observed_at,
+            "event_type": envelope.event_type.value,
+            "raw_ref": row_key,
+            "raw_checksum": envelope.compute_checksum(),
+            "normalized_payload": envelope.normalized_payload.model_dump(
+                mode="json", by_alias=True
+            ),
+            "schema_version": envelope.schema_version,
+            "processing_status": EventStatus.RECEIVED.value,
+            "received_via": "import",
+            "imported_by": principal.user_id,
+            "asset_id": envelope.asset_id,
+        }
     )
-    session.add(event)
-    await session.flush()
+    if not created:
+        # A concurrent import inserted the same (source_id, external_id) first.
+        return "duplicate", None
 
     if envelope.label is not None:
         await event_labels.create(

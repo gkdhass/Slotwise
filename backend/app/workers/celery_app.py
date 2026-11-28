@@ -8,6 +8,8 @@ Security and reliability defaults:
 
 from __future__ import annotations
 
+import os
+
 from celery import Celery
 
 from app.core.config import get_settings
@@ -21,7 +23,15 @@ celery_app = Celery(
     include=["app.workers.tasks"],
 )
 
+_beat_interval = int(os.getenv("CELERY_BEAT_INTERVAL_SECONDS", "10"))
+
 celery_app.conf.update(
+    beat_schedule={
+        "relay-outbox": {
+            "task": "app.workers.tasks.relay_outbox",
+            "schedule": _beat_interval,
+        },
+    },
     task_serializer="json",
     result_serializer="json",
     accept_content=["json"],

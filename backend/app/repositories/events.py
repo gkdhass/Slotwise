@@ -40,6 +40,40 @@ class EventRepository(BaseRepository[Event]):
         result = await self.session.execute(statement)
         return result.scalar_one_or_none()
 
+    async def insert_if_absent(self, values: Mapping[str, Any]) -> tuple[Event, bool]:
+        """Insert one event unless (source_id, external_id) already exists.
+
+        Unlike :meth:`upsert`, a conflict leaves the stored row untouched and
+        returns it. This is the atomic primitive the single-event ingestion path
+        uses so that two concurrent deliveries of the same event cannot both
+        insert (and one cannot raise a unique violation). Returns
+        ``(event, created)``.
+        """
+        payload = dict(values)
+        external_id = payload.get("external_id")
+        if external_id is None:
+            insert_statement = pg_insert(Event).values(**payload).returning(Event)
+            result = await self.session.execute(insert_statement)
+            return result.scalar_one(), True
+
+        statement: Any = (
+            pg_insert(Event)
+            .values(**payload)
+            .on_conflict_do_nothing(
+                index_elements=[Event.source_id, Event.external_id],
+                index_where=text("external_id IS NOT NULL"),
+            )
+            .returning(Event)
+        )
+        result = await self.session.execute(statement)
+        inserted = result.scalar_one_or_none()
+        if inserted is not None:
+            return inserted, True
+        existing = await self.get_by_source_external(payload["source_id"], external_id)
+        if existing is None:
+            raise RuntimeError("event insert conflicted but the existing row could not be read")
+        return existing, False
+
     async def upsert(self, values: Mapping[str, Any]) -> tuple[Event, bool]:
         """Insert or update one event keyed by (source_id, external_id).
 

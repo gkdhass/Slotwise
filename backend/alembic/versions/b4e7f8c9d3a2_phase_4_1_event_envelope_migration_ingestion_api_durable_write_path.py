@@ -125,6 +125,38 @@ def upgrade() -> None:
         CHECK (received_via IN ('api', 'import'))
     """)
 
+    # Apply least-privilege grants now that event_outbox exists.
+    _grant_application_role_phase4()
+
+
+def _app_role() -> str:
+    import re
+
+    role = op.get_context().config.get_main_option("app_db_role", "slotwise_app")
+    if not re.fullmatch(r"^[A-Za-z_][A-Za-z0-9_]*$", role):
+        raise ValueError("DATABASE_APP_ROLE contains unsafe characters")
+    return role
+
+
+def _grant_application_role_phase4() -> None:
+    role = _app_role()
+    op.execute(
+        f"""
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
+                GRANT USAGE ON SCHEMA public TO {role};
+                GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role};
+                GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {role};
+                -- audit_logs is append-only: revoke mutating privileges
+                REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs FROM {role};
+            END IF;
+        END
+        $$;
+        """
+    )
+
+
 
 def downgrade() -> None:
     # Remove CHECK constraints using raw SQL

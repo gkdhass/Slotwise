@@ -39,6 +39,36 @@ APP_INFO: Final = Gauge(
     labelnames=("version", "environment"),
 )
 
+EVENTS_RECEIVED_TOTAL: Final = Counter(
+    "events_received_total", "Total events received and accepted."
+)
+EVENTS_DUPLICATE_TOTAL: Final = Counter(
+    "events_duplicate_total", "Total duplicate events detected."
+)
+EVENTS_REJECTED_TOTAL: Final = Counter(
+    "events_rejected_total", "Total events rejected.", labelnames=("reason",)
+)
+EVENTS_QUARANTINED_TOTAL: Final = Counter(
+    "events_quarantined_total", "Total events quarantined during preprocessing."
+)
+EVENTS_FAILED_TOTAL: Final = Counter("events_failed_total", "Total events that failed processing.")
+EVENTS_INDEXED_TOTAL: Final = Counter("events_indexed_total", "Total events successfully indexed.")
+INDEX_FAILURES_TOTAL: Final = Counter("index_failures_total", "Total indexing failures.")
+
+PREPROCESSING_DURATION_SECONDS: Final = Histogram(
+    "preprocessing_duration_seconds",
+    "Preprocessing duration in seconds.",
+)
+
+OUTBOX_PENDING_DEPTH: Final = Gauge("outbox_pending_depth", "Number of PENDING outbox rows.")
+OUTBOX_OLDEST_PENDING_AGE_SECONDS: Final = Gauge(
+    "outbox_oldest_pending_age_seconds", "Age in seconds of the oldest pending outbox row."
+)
+
+SEARCH_INDEX_LAG_SECONDS: Final = Gauge(
+    "search_index_lag_seconds", "Lag in seconds between observation and indexing."
+)
+
 
 def refresh_queue_depth(settings: Settings) -> dict[str, int]:
     """Read queue lengths from Redis with short timeouts.

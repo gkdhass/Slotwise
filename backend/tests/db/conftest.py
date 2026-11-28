@@ -382,9 +382,27 @@ async def race_api_client(
         async with race_session_factory() as session:
             yield session
 
+    # Ingestion archives to object storage; keep it in memory so a race test
+    # exercises the real HTTP/DB path without reaching S3.
+    stored_objects: dict[str, bytes] = {}
+
+    class _MemoryStorage:
+        async def put_object(self, key: str, data: bytes, content_type: str) -> None:
+            stored_objects[key] = data
+
+        async def get_object(self, key: str) -> bytes | None:
+            return stored_objects.get(key)
+
+        async def generate_presigned_url(self, key: str, expires_in: int = 300) -> str:
+            return f"http://localhost:9000/test-bucket/{key}?expires={expires_in}"
+
+    from app.api.v1.endpoints.events import get_storage_service
+
+    app.storage_objects = stored_objects
     app.dependency_overrides[get_db_session] = _session_override
     app.dependency_overrides[get_redis_client] = lambda: fake_redis
     app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_storage_service] = lambda: _MemoryStorage()
 
     transport = ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:

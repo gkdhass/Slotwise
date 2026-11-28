@@ -28,6 +28,18 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      opensearch:
+        image: opensearchproject/opensearch:2.15.0
+        ports:
+          - 9200:9200
+        env:
+          discovery.type: single-node
+          DISABLE_SECURITY_PLUGIN: "true"
+        options: >-
+          --health-cmd "curl -s http://localhost:9200"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
     env:
       APP_ENV: test
       SECURITY_SECRET_KEY: test-only-secret-key-0123456789abcdef0123456789abcdef
